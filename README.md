@@ -2,6 +2,13 @@
 
 A Windows desktop application for preparing budget transactions, managing budget structures, maintaining voucher records, and generating approval documents.
 
+## Download (Windows Installer)
+
+- **[Download Budget Documentation System Setup 2.0.0.exe (Direct Download)](https://github.com/Chris-Nethun/Budget-Documentation-System/releases/latest/download/Budget.Documentation.System.Setup.2.0.0.exe)**
+- Or browse all builds on the **[GitHub Releases page](https://github.com/Chris-Nethun/Budget-Documentation-System/releases)**.
+
+> **Requirements on the target PC:** Windows 10 or 11 (64-bit) and Microsoft Word (for `.docx` → `.pdf` conversion). Python and Node.js are **not** required. If Windows SmartScreen appears on first run because the installer is unsigned, click **More info → Run anyway**.
+
 ## Architecture
 
 The application combines a **React + Electron** desktop interface with a **Python** backend (`desktop_api.py`, `backend.py`, `budget_loader.py`). For standalone Windows distribution, the Python backend and all required libraries are bundled via **PyInstaller** into `backend\desktop_api.exe`, and the complete desktop application can be packaged into a standalone Windows installer (`Setup.exe`) using **Electron Builder (NSIS)** or **Inno Setup 6** so target Windows PCs do **not** need Python or any Python packages installed.
