@@ -1,86 +1,138 @@
 # Budget Documentation System
 
-A Windows desktop application for preparing budget transactions, maintaining voucher records, and generating approval documents.
+A Windows desktop application for preparing budget transactions, managing budget structures, maintaining voucher records, and generating approval documents.
 
-## Current application
+## Architecture
 
-The application uses a React interface packaged with Electron and a Python backend. The desktop app communicates with the backend directly through Electron IPC; it does not start or require an HTTP server.
+The application combines a **React + Electron** desktop interface with a **Python** backend (`desktop_api.py`, `backend.py`, `budget_loader.py`). For standalone Windows distribution, the Python backend and all required libraries are bundled via **PyInstaller** into `backend\desktop_api.exe`, and the complete desktop application can be packaged into a standalone Windows installer (`Setup.exe`) using **Electron Builder (NSIS)** or **Inno Setup 6** so target Windows PCs do **not** need Python or any Python packages installed.
 
 ## Features
 
-- Search employees by Employee ID and load their stored details.
-- Select the B, C, D, and E main budgets and their payable sub-budget lines; income and A rows are excluded.
-- See allocated, spent, and remaining funds for each line and the selected main budget.
-- Block transactions that exceed the line's available balance.
-- Enter payment details and validate transactions.
-- Generate voucher and cover-letter documents in Word and PDF formats.
-- Update the `Vouchers` and `Transactions` sheets in the Excel workbook.
-- Review recent vouchers and open generated PDFs.
+- **Tabbed Workspace**:
+  - **Create Transaction** – Clean main view focused on Employee lookup, Payment details, live budget balance bar, and Voucher Preview.
+  - **Recent Vouchers** – Dedicated tab (with a live voucher count badge) to review past vouchers and open or reveal generated PDF/Word files.
+- **New Budget Manager**:
+  - Click **New Budget** in the top bar to open a confirmation warning before creating a new budget.
+  - Grouped form by Main Budget category (`+ Add Main Budget`, `Remove Main Budget`).
+  - Supports multi-line sub-budgets (`Sub Budget Code`, `Sub Budget Name`, `Allocated Value`, `Remove Row`, `+ Add Sub-Budget Line`) as well as single-item categories via **"Single budget item (no sub-budgets)"**.
+  - Trims leading/trailing whitespace, prevents duplicate Main/Sub budget codes, strips commas (`360,000` → `360000`), and validates numeric allocated values.
+  - Saves safely using a 5-step atomic sequence:
+    1. Serializes and writes to `budgets_extracted.tmp` in the same folder.
+    2. Flushes, closes, and reads/parses `budgets_extracted.tmp` back in to verify valid JSON.
+    3. Copies the existing `budgets_extracted.json` into `backups\budgets_extracted_YYYYMMDD_HHMMSS.json`.
+    4. Atomically replaces `budgets_extracted.json` via `os.replace()`.
+    5. Deletes `budgets_extracted.tmp` and leaves the original file untouched if any error occurs before step 4.
+  - Immediately reloads the new budget into the UI after saving.
+- **Password-Protected Excel Ledger (`database.xlsx`)**:
+  - Transparently decrypts and atomically re-encrypts `database.xlsx` using AES encryption (`msoffcrypto-tool`, default password `123`, configurable via `BUDGET_DB_PASSWORD`).
+  - Newly installed instances start clean with the initial budget (`0` spent, 100% remaining), all stored employees, and `0` previous vouchers or transactions.
+- **Employee Lookup, Live Balances & Document Generation**:
+  - Search employees by Employee ID or name and auto-fill stored details.
+  - View live allocated, spent, and remaining balances for main and sub-budget lines and block transactions that exceed remaining funds.
+  - Generate Voucher and Cover Letter `.docx` and `.pdf` documents and update the `Vouchers` and `Transactions` sheets in `database.xlsx`.
 
-## Project structure
+## User Data Directory (`%LOCALAPPDATA%\BudgetDocSystem\`)
 
-- `frontend/` – React UI, Electron desktop shell, and Windows installer configuration.
-- `backend.py` – Python document generation, balance checks, and Excel ledger updates.
-- `budget_loader.py` – parses `budget.csv`, normalizes budget codes, and refreshes the generated B/C/D/E catalog.
-- `desktop_api.py` – action bridge used by the desktop app over Electron IPC.
-- `database.xlsx` – workbook used by the source checkout.
-- `budget.csv` – source budget, including allocations and rate/quantity calculations.
-- `budgets_extracted.json` – generated budget catalog; do not edit directly.
-- `VoucherTemplate.docx`, `CoverLetterTemplate.docx` – document templates.
-- `Output/` – generated documents when running from the source checkout.
-- `tests/test_budget.py` – budget and transaction tests.
+All user-editable files are stored in `%LOCALAPPDATA%\BudgetDocSystem\` instead of `C:\Program Files\` so Windows write permissions never block updates:
+
+```text
+%LOCALAPPDATA%\BudgetDocSystem\
+├── budgets_extracted.json                 # Active budget catalog
+├── budget.csv                             # Optional CSV source
+├── database.xlsx                          # Encrypted Excel database (Employees, Vouchers, Transactions)
+├── VoucherTemplate.docx                   # Voucher Word template
+├── CoverLetterTemplate.docx               # Cover letter Word template
+├── backups\                               # Timestamped backups created before every New Budget replacement
+│   └── budgets_extracted_YYYYMMDD_HHMMSS.json
+└── Output\                                # Generated Voucher & Cover Letter (.docx and .pdf) files
+```
+
+On first launch, missing seed files are automatically copied from the installed application's `resources\budget-data\` folder. Click **Show database.xlsx** in the top bar to open the active data directory. You can override the data directory for isolated testing by setting the `BUDGET_APP_DATA_DIR` environment variable.
+
+## Project Structure (`app/`)
+
+- `frontend/` – React UI (`src/`), Electron desktop shell (`electron/`), and Electron packaging config (`package.json`)
+- `frontend/src/components/NewBudgetModal.jsx` – Grouped New Budget entry form and client-side validation
+- `backend.py` – Encrypted Excel read/write, document generation, live balance checks, and ledger updates
+- `budget_loader.py` – CSV catalog loader and atomic `.tmp` + backup `save_new_budget()` persistence
+- `desktop_api.py` – Electron IPC JSON bridge
+- `backend.spec` – PyInstaller specification producing `dist\backend\desktop_api.exe`
+- `BudgetApp.iss` – Inno Setup 6 script producing `installer_output\BudgetDocSystem_Setup.exe`
+- `build_installer.ps1` – Automated build script (PyInstaller + Vite/Electron + Inno Setup)
+- `database.xlsx` – Clean, password-protected (`123`) seed workbook (employees only; no prior transactions)
+- `budgets_extracted.json`, `budget.csv` – Initial budget catalog
+- `VoucherTemplate.docx`, `CoverLetterTemplate.docx` – Word document templates
+- `tests/test_budget.py` – Automated pytest suite
 
 ## Requirements
 
-- Windows 10 or 11.
-- Python 3.9 or later and the required packages:
+### Target End-User PC (Installed via `Setup.exe`)
 
+- Windows 10 or 11 (64-bit). **No Python installation required.**
+- Microsoft Word installed for PDF conversion (`docx2pdf` uses Word automation).
+
+### Developer / Build PC
+
+- Windows 10 or 11 (64-bit)
+- Python 3.9+ with packages:
   ```bash
-  pip install pandas openpyxl python-docx docx2pdf pywin32
+  pip install pandas openpyxl msoffcrypto-tool python-docx docx2pdf pywin32 pyinstaller pytest
   ```
+- Node.js 18+ and npm
+- [Inno Setup 6](https://jrsoftware.org/isdl.php) *(optional, if building via `BudgetApp.iss` instead of Electron Builder NSIS)*
 
-- Node.js and npm to develop or build the desktop application.
-- Microsoft Word for PDF conversion (`docx2pdf` uses Word automation).
+## Running in Development Mode
 
-## Run the desktop app from source
-
-From the project folder:
+From `app/`:
 
 ```bash
-pip install pandas openpyxl python-docx docx2pdf pywin32
+pip install pandas openpyxl msoffcrypto-tool python-docx docx2pdf pywin32
 cd frontend
 npm install
 npm run desktop:dev
 ```
 
-In source mode, the app uses the workbook and templates in the project folder.
+## Building the Standalone Windows Installer (`Setup.exe`)
 
-## Build a Windows installer
+### Option 1: PyInstaller + Electron Builder NSIS Installer
 
-From `frontend/`:
+From `app/` in PowerShell:
 
-```bash
+```powershell
+pyinstaller --noconfirm --clean backend.spec
+cd frontend
 npm install
 npm run dist:win
 ```
 
-The installer is created in `frontend/dist/`. The installer does not include a workbook or generated documents. On first launch, select the workbook to use. The app copies it into `%APPDATA%\budget-docs-frontend\database.xlsx` and stores subsequent workbook updates and generated documents there; the selected original workbook is not modified. In the app, use **Show database.xlsx** to open the folder containing the workbook the app updates. Python and the packages above must be installed on the computer running the app.
+Output installer: `app\frontend\dist\Budget Documentation System Setup 2.0.0.exe`
 
-The application is desktop-only. There is no browser UI or HTTP server to start. Changes to `budget.csv` are detected by modification time when the app loads budgets, checks a balance, or processes a transaction; the desktop app also refreshes the catalog every 15 seconds and when it regains focus. For an installed app, edit `%APPDATA%\budget-docs-frontend\budget.csv`; source mode uses the file in the project folder. The JSON catalog is replaced atomically; if the CSV is invalid, the last good catalog is retained and the app reports the parsing error.
+### Option 2: PyInstaller + Inno Setup 6 (`build_installer.ps1`)
 
-Only payable rows with a positive allocation appear in the sub-budget dropdown; headings, totals, and A/income rows are omitted. The C contribution is represented as its own selectable line. Codes are normalized (for example `B.4` to `B4` and `D1.2,2` to `D1.2.2`). Exhausted lines remain visible but cannot be selected.
+From `app/` in PowerShell:
 
-The budget bar shows the selected main or sub line's allocation, voucher spending to date, and projected remaining balance after the amount currently entered. Processing rechecks the employee and current sub-line balance under a lock before generating documents. Ledger rows are written last, and any documents are removed if PDF conversion or ledger writing fails.
-
-Run the focused tests from the project folder:
-
-```bash
-pip install pytest
-pytest -q tests/test_budget.py
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 ```
 
-The tests use temporary copies of the workbook and CSV and stub Windows COM/PDF conversion, so they do not require Microsoft Word. They cover catalog filtering and code normalization, per-line/main balances, CSV refresh, transaction bounds, unknown employees, and failed PDF conversion.
+This runs:
+1. **PyInstaller** (`pyinstaller --noconfirm --clean backend.spec`) → builds `dist\backend\desktop_api.exe`
+2. **Vite + Electron Builder** (`npm run pack:dir`) → builds `frontend\dist\win-unpacked\` with the bundled PyInstaller backend and templates
+3. **Inno Setup 6** (`ISCC.exe BudgetApp.iss`) → produces `installer_output\BudgetDocSystem_Setup.exe`
 
-## Data and generated documents
+## Testing Without Installing
 
-The workbook must contain `Employees`, `Vouchers`, and `Transactions` sheets. The Word templates must be available to the backend. The remaining balance for a budget line is its `allocated` amount from `budget.csv` minus the sum of `Amount` values in `Vouchers` for that `Sub Budget Code`. In the packaged desktop app, workbook changes and generated documents are kept in the app's Windows application-data folder; when running from source, they are kept in the project folder's `database.xlsx` and `Output/`.
+To test the packaged app cleanly in an isolated temporary folder without touching `%LOCALAPPDATA%\BudgetDocSystem\`:
+
+```powershell
+$env:BUDGET_APP_DATA_DIR = "$env:TEMP\BudgetDocFreshTest"
+& ".\app\frontend\dist\win-unpacked\Budget Documentation System.exe"
+```
+
+## Running Automated Tests
+
+From `app/`:
+
+```bash
+pytest -q tests/test_budget.py
+```

@@ -8,36 +8,66 @@ const projectDir = path.resolve(__dirname, '..', '..');
 const dataSourceDir = isPackaged
   ? path.join(process.resourcesPath, 'budget-data')
   : projectDir;
-const dataDir = isPackaged ? app.getPath('userData') : projectDir;
+
+function resolveDataDir() {
+  if (process.env.BUDGET_APP_DATA_DIR && process.env.BUDGET_APP_DATA_DIR.trim()) {
+    return path.resolve(process.env.BUDGET_APP_DATA_DIR.trim());
+  }
+  const localAppData = process.env.LOCALAPPDATA || app.getPath('userData');
+  return path.join(localAppData, 'BudgetDocSystem');
+}
+
+const dataDir = resolveDataDir();
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 let pythonRequestQueue = Promise.resolve();
 
+function resolveBundledBackendExe() {
+  const candidates = [];
+  if (isPackaged) {
+    candidates.push(path.join(process.resourcesPath, 'backend', 'desktop_api.exe'));
+    candidates.push(path.join(path.dirname(process.execPath), 'backend', 'desktop_api.exe'));
+  }
+  candidates.push(path.join(projectDir, 'dist', 'backend', 'desktop_api.exe'));
+  candidates.push(path.join(projectDir, 'backend', 'desktop_api.exe'));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 async function prepareDataDirectory() {
   fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'backups'), { recursive: true });
+  fs.mkdirSync(path.join(dataDir, 'Output'), { recursive: true });
 
-  for (const file of ['backend.py', 'budget_loader.py', 'desktop_api.py']) {
-    const source = path.join(dataSourceDir, file);
-    const destination = path.join(dataDir, file);
-    if (source !== destination) fs.copyFileSync(source, destination);
-  }
-
+  // Seed initial editable files and templates without overwriting existing user data
   for (const file of [
     'budget.csv',
     'budgets_extracted.json',
     'VoucherTemplate.docx',
     'CoverLetterTemplate.docx',
+    'database.xlsx',
   ]) {
+    const source = path.join(dataSourceDir, file);
     const destination = path.join(dataDir, file);
-    if (!fs.existsSync(destination)) {
-      fs.copyFileSync(path.join(dataSourceDir, file), destination);
+    if (!fs.existsSync(destination) && fs.existsSync(source)) {
+      fs.copyFileSync(source, destination);
     }
   }
 
-  const previousServer = path.join(dataDir, 'server.py');
-  if (isPackaged && fs.existsSync(previousServer)) fs.unlinkSync(previousServer);
-
-  const outputDir = path.join(dataDir, 'Output');
-  fs.mkdirSync(outputDir, { recursive: true });
+  // Only copy Python scripts into dataDir when running without a bundled PyInstaller exe
+  if (!resolveBundledBackendExe()) {
+    for (const file of ['backend.py', 'budget_loader.py', 'desktop_api.py']) {
+      const source = path.join(dataSourceDir, file);
+      const destination = path.join(dataDir, file);
+      if (fs.existsSync(source) && source !== destination) {
+        fs.copyFileSync(source, destination);
+      }
+    }
+  }
 
   const databasePath = path.join(dataDir, 'database.xlsx');
   if (!fs.existsSync(databasePath)) {
@@ -55,11 +85,18 @@ async function prepareDataDirectory() {
 
 function invokePython(request) {
   return new Promise((resolve, reject) => {
-    const python = process.env.BUDGET_PYTHON || 'python';
-    const child = spawn(python, [path.join(dataDir, 'desktop_api.py')], {
+    const bundledExe = resolveBundledBackendExe();
+    const command = bundledExe || process.env.BUDGET_PYTHON || 'python';
+    const args = bundledExe ? [] : [path.join(dataSourceDir, 'desktop_api.py')];
+
+    const child = spawn(command, args, {
       cwd: dataDir,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        BUDGET_APP_DATA_DIR: dataDir,
+      },
     });
     let stdout = '';
     let stderr = '';
@@ -68,19 +105,19 @@ function invokePython(request) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', (error) => reject(new Error(`Could not start Python: ${error.message}`)));
+    child.on('error', (error) => reject(new Error(`Could not start backend: ${error.message}`)));
     child.on('close', (code) => {
       let result;
       try {
         result = JSON.parse(stdout);
       } catch {
         reject(new Error(code !== 0
-          ? stderr.trim() || `Python exited with code ${code}`
-          : `Python returned invalid output${stderr ? `: ${stderr.trim()}` : ''}`));
+          ? stderr.trim() || `Backend exited with code ${code}`
+          : `Backend returned invalid output${stderr ? `: ${stderr.trim()}` : ''}`));
         return;
       }
       if (code !== 0 && result.status !== 'error') {
-        reject(new Error(stderr.trim() || `Python exited with code ${code}`));
+        reject(new Error(stderr.trim() || `Backend exited with code ${code}`));
         return;
       }
       resolve(result);
@@ -95,6 +132,7 @@ ipcMain.handle('budget:request', (_event, request) => {
   pythonRequestQueue = operation.catch(() => {});
   return operation;
 });
+
 ipcMain.handle('budget:open-file', async (_event, name, reveal) => {
   if (typeof name !== 'string' || path.basename(name) !== name) {
     throw new Error('Invalid document name.');
@@ -110,6 +148,7 @@ ipcMain.handle('budget:open-file', async (_event, name, reveal) => {
   const error = await shell.openPath(filePath);
   if (error) throw new Error(error);
 });
+
 ipcMain.handle('budget:show-database', () => {
   const databasePath = path.join(dataDir, 'database.xlsx');
   if (!fs.existsSync(databasePath) || !fs.statSync(databasePath).isFile()) {

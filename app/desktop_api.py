@@ -8,6 +8,16 @@ import pandas as pd
 import backend
 
 
+def _configure_utf8_streams():
+    for name in ("stdin", "stdout"):
+        stream = getattr(sys, name, None)
+        if stream and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+
+
 def clean(value):
     if pd.isna(value):
         return ""
@@ -17,7 +27,7 @@ def clean(value):
 
 
 def list_employees():
-    df = pd.read_excel(backend.DB_PATH, sheet_name="Employees")
+    df = backend.read_excel_sheet(backend.DB_PATH, sheet_name="Employees")
     rows = [
         {
             "id": str(clean(row.get("Employee ID"))),
@@ -59,7 +69,7 @@ def files_for(voucher_id):
 
 
 def list_vouchers(limit=25):
-    df = pd.read_excel(backend.DB_PATH, sheet_name="Vouchers")
+    df = backend.read_excel_sheet(backend.DB_PATH, sheet_name="Vouchers")
     rows = []
     for row in reversed(df.to_dict("records")):
         voucher_id = str(clean(row.get("Voucher ID")))
@@ -103,11 +113,31 @@ def process_transaction(body):
     return result
 
 
+def get_paths():
+    budgets_path = os.path.abspath(backend.budget_loader.BUDGETS_JSON)
+    db_path = os.path.abspath(backend.DB_PATH)
+    data_dir = os.path.dirname(budgets_path)
+    return {
+        "status": "success",
+        "data": {
+            "dataDir": data_dir,
+            "budgetsPath": budgets_path,
+            "backupsDir": os.path.join(data_dir, "backups"),
+            "dbPath": db_path,
+            "outputDir": os.path.join(os.path.dirname(db_path), "Output"),
+        },
+    }
+
+
 def handle(request):
     action = request.get("action")
     payload = request.get("payload") or {}
     if action == "budgets":
         return backend.get_budgets()
+    if action == "save_budgets":
+        return backend.save_budgets(payload)
+    if action == "paths":
+        return get_paths()
     if action == "balance":
         return backend.get_balance(str(payload.get("budgetCode", payload.get("subBudgetCode", ""))))
     if action == "employees":
@@ -125,9 +155,10 @@ def handle(request):
 
 
 if __name__ == "__main__":
+    _configure_utf8_streams()
     try:
         result = handle(json.loads(sys.stdin.read() or "{}"))
-        print(json.dumps(result, default=str))
+        print(json.dumps(result, default=str, ensure_ascii=False))
     except Exception as error:
-        print(json.dumps({"status": "error", "message": str(error)}))
+        print(json.dumps({"status": "error", "message": str(error)}, ensure_ascii=False))
         sys.exit(1)

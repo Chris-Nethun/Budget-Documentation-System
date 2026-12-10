@@ -9,6 +9,7 @@ async function request(action, payload = {}) {
 
 export const api = {
   budgets: () => request('budgets').then((r) => r.data),
+  saveBudgets: (payload) => request('save_budgets', payload),
   employees: () => request('employees').then((r) => r.data),
   employee: (employeeId) => request('employee', { employeeId }).then((r) => r.data),
   balance: (budgetCode) => request('balance', { budgetCode }).then((r) => r.data),

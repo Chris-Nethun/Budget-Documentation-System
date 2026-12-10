@@ -1,14 +1,32 @@
-"""Parse budget.csv into the budget catalog consumed by the desktop UI."""
+"""Parse budget.csv and manage atomic updates to budgets_extracted.json."""
 import csv
 import json
+import math
 import os
 import re
+import shutil
+import sys
 import tempfile
 import threading
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DATA_FOLDER_NAME = "BudgetDocSystem"
+
+
+def get_default_data_dir():
+    """Return user-writable data dir (%LOCALAPPDATA%\\BudgetDocSystem when packaged/configured)."""
+    override = os.environ.get("BUDGET_APP_DATA_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(local_app_data, APP_DATA_FOLDER_NAME)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BASE_DIR = get_default_data_dir()
 BUDGET_CSV = os.path.join(BASE_DIR, "budget.csv")
 BUDGETS_JSON = os.path.join(BASE_DIR, "budgets_extracted.json")
 MAIN_CODES = ("B", "C", "D", "E")
@@ -146,8 +164,111 @@ def parse_budget_csv(path=None):
     }
 
 
+def _parse_allocated_value(raw_value, label):
+    """Validate allocated value and convert to int or float (never str/bool)."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        raise ValueError(f"Allocated value for '{label}' must be a valid number.")
+
+    if isinstance(raw_value, int):
+        if raw_value < 0:
+            raise ValueError(f"Allocated value for '{label}' cannot be negative.")
+        return raw_value
+
+    if isinstance(raw_value, float):
+        if not math.isfinite(raw_value) or raw_value < 0:
+            raise ValueError(f"Allocated value for '{label}' must be a valid non-negative number.")
+        return int(raw_value) if raw_value.is_integer() else raw_value
+
+    if isinstance(raw_value, str):
+        cleaned = raw_value.replace(",", "").strip()
+        if not cleaned:
+            raise ValueError(f"Allocated value for '{label}' is required.")
+        try:
+            amount = Decimal(cleaned)
+        except InvalidOperation as error:
+            raise ValueError(f"Allocated value for '{label}' must be a valid number.") from error
+        if not amount.is_finite() or amount < 0:
+            raise ValueError(f"Allocated value for '{label}' must be a valid non-negative number.")
+        return _number(amount)
+
+    raise ValueError(f"Allocated value for '{label}' must be a valid number.")
+
+
+def validate_and_normalize_budget_payload(payload):
+    """Validate and normalize a New Budget payload to the exact budgets_extracted.json schema."""
+    if not isinstance(payload, dict):
+        raise ValueError("Budget data must be a JSON object.")
+
+    raw_main = payload.get("main")
+    raw_sub = payload.get("sub")
+    if not isinstance(raw_main, list) or len(raw_main) == 0:
+        raise ValueError("At least one Main Budget category is required.")
+    if not isinstance(raw_sub, dict):
+        raise ValueError("Budget data must contain a 'sub' mapping.")
+
+    normalized_main = []
+    normalized_sub = {}
+    seen_main_codes = set()
+    seen_sub_codes = set()
+
+    for idx, item in enumerate(raw_main, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Main Budget #{idx} is invalid.")
+        code = str(item.get("code", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not code:
+            raise ValueError(f"Main Budget #{idx} is missing a Main Budget Code.")
+        if not name:
+            raise ValueError(f"Main Budget '{code}' is missing a Main Budget Name.")
+
+        main_key_cf = code.casefold()
+        if main_key_cf in seen_main_codes:
+            raise ValueError(f"Duplicate Main Budget Code: '{code}'.")
+        seen_main_codes.add(main_key_cf)
+
+        normalized_main.append({"code": code, "name": name})
+
+        sub_key = f"{code}. {name}"
+        if sub_key not in raw_sub:
+            raise ValueError(f"Missing sub-budget list for '{sub_key}'.")
+
+        sub_rows = raw_sub[sub_key]
+        if not isinstance(sub_rows, list) or len(sub_rows) == 0:
+            raise ValueError(f"Main Budget '{sub_key}' must have at least one budget line.")
+
+        normalized_lines = []
+        for row_idx, row in enumerate(sub_rows, start=1):
+            if not isinstance(row, dict):
+                raise ValueError(f"Sub-budget #{row_idx} under '{sub_key}' is invalid.")
+            sub_code = str(row.get("code", "")).strip()
+            sub_name = str(row.get("name", "")).strip()
+            if not sub_code:
+                raise ValueError(f"Sub-budget #{row_idx} under '{sub_key}' is missing a Sub Budget Code.")
+            if not sub_name:
+                raise ValueError(f"Sub-budget '{sub_code}' under '{sub_key}' is missing a Sub Budget Name.")
+
+            sub_key_cf = sub_code.casefold()
+            if sub_key_cf in seen_sub_codes:
+                raise ValueError(f"Duplicate Sub Budget Code: '{sub_code}'.")
+            seen_sub_codes.add(sub_key_cf)
+
+            allocated = _parse_allocated_value(row.get("allocated"), sub_code)
+            normalized_lines.append({
+                "code": sub_code,
+                "name": sub_name,
+                "allocated": allocated,
+            })
+
+        normalized_sub[sub_key] = normalized_lines
+
+    return {
+        "main": normalized_main,
+        "sub": normalized_sub,
+    }
+
+
 def _atomic_write(path, write):
-    directory = os.path.dirname(path)
+    directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     descriptor, temporary_path = tempfile.mkstemp(prefix=".budget-", dir=directory)
     try:
@@ -161,11 +282,97 @@ def _atomic_write(path, write):
             os.unlink(temporary_path)
 
 
+def save_new_budget(payload):
+    """
+    Safely replace budgets_extracted.json using the exact atomic .tmp + backup sequence:
+      1. Serialize and write to budgets_extracted.tmp in the same folder.
+      2. Flush, close, and read/parse budgets_extracted.tmp back in to verify valid JSON.
+      3. Copy existing budgets_extracted.json (if it exists) to backups/budgets_extracted_YYYYMMDD_HHMMSS.json.
+      4. Atomically replace budgets_extracted.json with budgets_extracted.tmp via os.replace().
+      5. If any error occurs before step 4, delete budgets_extracted.tmp and leave budgets_extracted.json untouched.
+    """
+    target_path = os.path.abspath(BUDGETS_JSON)
+    target_dir = os.path.dirname(target_path)
+    tmp_path = os.path.join(target_dir, "budgets_extracted.tmp")
+    backups_dir = os.path.join(target_dir, "backups")
+    mtime_path = target_path + ".source-mtime"
+
+    replaced = False
+    backup_path = ""
+
+    with _lock:
+        try:
+            budget_data = validate_and_normalize_budget_payload(payload)
+            serialized = json.dumps(budget_data, indent=4, ensure_ascii=False)
+            os.makedirs(target_dir, exist_ok=True)
+
+            # Step 1 & Step 2a: Write to budgets_extracted.tmp, flush, fsync, and close
+            with open(tmp_path, "w", encoding="utf-8", newline="") as tmp_stream:
+                tmp_stream.write(serialized)
+                tmp_stream.flush()
+                os.fsync(tmp_stream.fileno())
+
+            # Step 2b: Read and parse budgets_extracted.tmp back in to verify valid JSON
+            with open(tmp_path, "r", encoding="utf-8") as verify_stream:
+                verified = json.load(verify_stream)
+
+            if (
+                not isinstance(verified, dict)
+                or not isinstance(verified.get("main"), list)
+                or not isinstance(verified.get("sub"), dict)
+                or len(verified["main"]) != len(budget_data["main"])
+            ):
+                raise ValueError("Verification of budgets_extracted.tmp failed.")
+
+            # Step 3: Back up existing budgets_extracted.json before replacing
+            if os.path.isfile(target_path):
+                os.makedirs(backups_dir, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                candidate = os.path.join(backups_dir, f"budgets_extracted_{timestamp}.json")
+                suffix = 1
+                while os.path.exists(candidate):
+                    candidate = os.path.join(backups_dir, f"budgets_extracted_{timestamp}_{suffix}.json")
+                    suffix += 1
+                shutil.copy2(target_path, candidate)
+                backup_path = candidate
+
+            # Step 4: Atomically replace budgets_extracted.json with budgets_extracted.tmp
+            os.replace(tmp_path, target_path)
+            replaced = True
+
+            # Sync source-mtime to current budget.csv so periodic refreshes preserve this custom budget
+            csv_path = BUDGET_CSV
+            if os.path.isfile(csv_path):
+                source_signature = f"{LOADER_VERSION}:{os.stat(csv_path).st_mtime_ns}"
+                _atomic_write(mtime_path, lambda stream: stream.write(source_signature))
+
+            return {
+                "status": "success",
+                "message": "New budget saved successfully.",
+                "budgets_path": target_path,
+                "backup_path": backup_path,
+            }
+        except Exception as error:
+            # Step 5: Delete budgets_extracted.tmp on error before step 4; leave active file untouched
+            if not replaced and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            return {
+                "status": "error",
+                "message": f"Could not save new budget: {error}",
+            }
+
+
 def ensure_current():
     csv_path = BUDGET_CSV
     json_path = BUDGETS_JSON
     mtime_path = json_path + ".source-mtime"
     with _lock:
+        if not os.path.isfile(csv_path) and os.path.isfile(json_path):
+            return None
+
         try:
             source_mtime = os.stat(csv_path).st_mtime_ns
             source_signature = f"{LOADER_VERSION}:{source_mtime}"

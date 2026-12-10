@@ -1,3 +1,4 @@
+import io
 import sys
 import pandas as pd
 import json
@@ -7,6 +8,13 @@ import uuid
 import tempfile
 import threading
 from decimal import Decimal, InvalidOperation
+
+try:
+    import msoffcrypto
+    from msoffcrypto.format.ooxml import OOXMLFile
+except ImportError:
+    msoffcrypto = None
+    OOXMLFile = None
 
 try:
     import pythoncom
@@ -23,12 +31,106 @@ import re
 
 import budget_loader
 
-DB_PATH = 'database.xlsx'
+DB_PATH = os.path.join(budget_loader.BASE_DIR, "database.xlsx")
+DB_PASSWORD = os.environ.get("BUDGET_DB_PASSWORD", "123")
 db_lock = threading.Lock()
+
+
+def _open_workbook_bytes(path):
+    """Read an Excel workbook (password-protected or plain) into a BytesIO buffer."""
+    with open(path, "rb") as stream:
+        raw = stream.read()
+
+    buf = io.BytesIO(raw)
+    if msoffcrypto is not None:
+        try:
+            office = msoffcrypto.OfficeFile(buf)
+            if office.is_encrypted():
+                decrypted = io.BytesIO()
+                office.load_key(password=DB_PASSWORD)
+                office.decrypt(decrypted)
+                decrypted.seek(0)
+                return decrypted
+        except Exception as error:
+            if raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+                raise ValueError(f"Could not decrypt database workbook: {error}") from error
+    buf.seek(0)
+    return buf
+
+
+def read_excel_sheet(path, sheet_name):
+    stream = _open_workbook_bytes(path)
+    return pd.read_excel(stream, sheet_name=sheet_name, engine="openpyxl")
+
+
+def read_all_sheets(path):
+    stream = _open_workbook_bytes(path)
+    with pd.ExcelFile(stream, engine="openpyxl") as workbook:
+        return {sheet: workbook.parse(sheet) for sheet in workbook.sheet_names}
+
+
+def write_all_sheets(path, sheets, password=None):
+    """Atomically write all sheets to path, encrypted with DB_PASSWORD by default."""
+    database_path = os.path.abspath(path)
+    pwd = DB_PASSWORD if password is None else password
+
+    plain_buf = io.BytesIO()
+    with pd.ExcelWriter(plain_buf, engine="openpyxl") as writer:
+        for sheet, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=sheet, index=False)
+    plain_buf.seek(0)
+
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=".budget-ledger-", suffix=".xlsx", dir=os.path.dirname(database_path)
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as out_file:
+            if pwd:
+                if OOXMLFile is None:
+                    raise RuntimeError("msoffcrypto-tool is required to write password-protected database.xlsx")
+                OOXMLFile(plain_buf).encrypt(pwd, out_file)
+            else:
+                out_file.write(plain_buf.getvalue())
+            out_file.flush()
+            os.fsync(out_file.fileno())
+        os.replace(temporary_path, database_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def _resolve_template_path(filename):
+    """Locate a Word template in the active data dir first, then bundled app directories."""
+    candidates = [
+        os.path.dirname(os.path.abspath(DB_PATH)),
+        os.path.dirname(os.path.abspath(__file__)),
+    ]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.extend([
+            exe_dir,
+            os.path.dirname(exe_dir),
+            os.path.join(os.path.dirname(exe_dir), "budget-data"),
+            getattr(sys, "_MEIPASS", exe_dir),
+        ])
+    for folder in candidates:
+        path = os.path.join(folder, filename)
+        if os.path.isfile(path):
+            return path
+    return filename
+
+
+def _canonical_code(raw_value):
+    text = str(raw_value).strip()
+    try:
+        return budget_loader.normalize_code(text)
+    except ValueError:
+        return text
+
 
 def get_employee(emp_id):
     try:
-        df = pd.read_excel(DB_PATH, sheet_name='Employees')
+        df = read_excel_sheet(DB_PATH, sheet_name='Employees')
         emp = df[df['Employee ID'].astype(str).str.strip() == str(emp_id).strip()]
         if emp.empty:
             return {"status": "error", "message": "Employee ID not found"}
@@ -37,6 +139,7 @@ def get_employee(emp_id):
         return {"status": "success", "data": data}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
 
 def get_budgets():
     try:
@@ -47,13 +150,26 @@ def get_budgets():
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
+
+def save_budgets(payload):
+    with db_lock:
+        result = budget_loader.save_new_budget(payload)
+        if result.get("status") != "success":
+            return result
+        try:
+            result["data"] = _catalog_with_balances()
+        except Exception:
+            result["data"] = budget_loader.read_catalog()
+        return result
+
+
 def _number(value):
     return int(value) if value == value.to_integral_value() else float(value)
 
 
 def _catalog_with_balances(catalog=None):
     catalog = catalog or budget_loader.read_catalog()
-    vouchers = pd.read_excel(DB_PATH, sheet_name="Vouchers")
+    vouchers = read_excel_sheet(DB_PATH, sheet_name="Vouchers")
     if "Sub Budget Code" not in vouchers or "Amount" not in vouchers:
         raise ValueError("Vouchers sheet is missing required budget columns")
 
@@ -64,56 +180,75 @@ def _catalog_with_balances(catalog=None):
         if pd.isna(raw_code) or pd.isna(value):
             continue
         try:
-            code = budget_loader.normalize_code(str(raw_code))
+            code = _canonical_code(raw_code)
             amount = Decimal(str(value))
         except (ValueError, InvalidOperation) as error:
             raise ValueError(f"Invalid voucher budget entry: {raw_code}, {value}") from error
         if not amount.is_finite():
             raise ValueError(f"Invalid voucher amount for {code}: {value}")
-        spent_by_code[code] = spent_by_code.get(code, Decimal("0")) + amount
+        key = code.casefold()
+        spent_by_code[key] = spent_by_code.get(key, Decimal("0")) + amount
 
     for main in catalog["main"]:
         key = f"{main['code']}. {main['name']}"
-        for line in catalog["sub"][key]:
+        for line in catalog["sub"].get(key, []):
             allocated = Decimal(str(line["allocated"]))
-            spent = spent_by_code.get(line["code"], Decimal("0"))
+            line_code_key = _canonical_code(line["code"]).casefold()
+            spent = spent_by_code.get(line_code_key, Decimal("0"))
             line["spent"] = _number(spent)
             line["remaining"] = _number(allocated - spent)
     return catalog
 
 
+def _find_main_entry(catalog, budget_code):
+    target = str(budget_code).strip().casefold()
+    for item in catalog["main"]:
+        if item["code"].strip().casefold() == target:
+            return item
+    return None
+
+
+def _find_sub_entry(catalog, budget_code):
+    raw_target = str(budget_code).strip().casefold()
+    canon_target = _canonical_code(budget_code).casefold()
+    for main in catalog["main"]:
+        key = f"{main['code']}. {main['name']}"
+        for line in catalog["sub"].get(key, []):
+            line_raw = line["code"].strip().casefold()
+            line_canon = _canonical_code(line["code"]).casefold()
+            if line_raw == raw_target or line_canon == canon_target:
+                return main, line
+    return None, None
+
+
 def _balance_data(budget_code, catalog=None):
     try:
         catalog = _catalog_with_balances(catalog)
-        main = next((item for item in catalog["main"] if item["code"] == budget_code), None)
+        main = _find_main_entry(catalog, budget_code)
         if main:
-            lines = catalog["sub"][f"{main['code']}. {main['name']}"]
+            lines = catalog["sub"].get(f"{main['code']}. {main['name']}", [])
             allocated = sum((Decimal(str(line["allocated"])) for line in lines), Decimal("0"))
             spent = sum((Decimal(str(line["spent"])) for line in lines), Decimal("0"))
             remaining = allocated - spent
             return {
                 "status": "success",
                 "data": {
-                    "budgetCode": budget_code,
-                    "mainBudgetCode": budget_code,
+                    "budgetCode": main["code"],
+                    "mainBudgetCode": main["code"],
                     "allocated": _number(allocated),
                     "spent": _number(spent),
                     "remaining": _number(remaining),
                 },
             }
 
-        line = next(
-            (line for lines in catalog["sub"].values()
-             for line in lines if line["code"] == budget_code),
-            None,
-        )
+        _, line = _find_sub_entry(catalog, budget_code)
         if line is None:
             return {"status": "error", "message": f"Unknown budget code: {budget_code}"}
         return {
             "status": "success",
             "data": {
-                "budgetCode": budget_code,
-                "subBudgetCode": budget_code,
+                "budgetCode": line["code"],
+                "subBudgetCode": line["code"],
                 "allocated": line["allocated"],
                 "spent": line["spent"],
                 "remaining": line["remaining"],
@@ -127,19 +262,13 @@ def get_balance(budget_code):
     error = budget_loader.ensure_current()
     if error:
         return error
-    code = str(budget_code).strip()
-    try:
-        code = budget_loader.normalize_code(code)
-    except ValueError:
-        code = code.upper()
-    return _balance_data(code)
+    return _balance_data(str(budget_code).strip())
 
 
 def _write_ledger(emp_id, amount, date_str, main_budget, sub_budget, payment_method,
                   prepared_by, description, voucher_id, remaining):
     database_path = os.path.abspath(DB_PATH)
-    with pd.ExcelFile(database_path) as workbook:
-        sheets = {sheet: workbook.parse(sheet) for sheet in workbook.sheet_names}
+    sheets = read_all_sheets(database_path)
 
     vouchers_df = sheets["Vouchers"]
     new_voucher = pd.DataFrame([{
@@ -153,7 +282,11 @@ def _write_ledger(emp_id, amount, date_str, main_budget, sub_budget, payment_met
         "Payment Method": payment_method,
         "Prepared By": prepared_by,
     }])
-    sheets["Vouchers"] = pd.concat([vouchers_df, new_voucher], ignore_index=True)
+    sheets["Vouchers"] = (
+        new_voucher.reindex(columns=vouchers_df.columns)
+        if vouchers_df.empty
+        else pd.concat([vouchers_df, new_voucher], ignore_index=True)
+    )
 
     transactions_df = sheets["Transactions"]
     new_transaction = pd.DataFrame([{
@@ -167,20 +300,13 @@ def _write_ledger(emp_id, amount, date_str, main_budget, sub_budget, payment_met
         "Payment Method": payment_method,
         "Prepared By": prepared_by,
     }])
-    sheets["Transactions"] = pd.concat([transactions_df, new_transaction], ignore_index=True)
-
-    descriptor, temporary_path = tempfile.mkstemp(
-        prefix=".budget-ledger-", suffix=".xlsx", dir=os.path.dirname(database_path)
+    sheets["Transactions"] = (
+        new_transaction.reindex(columns=transactions_df.columns)
+        if transactions_df.empty
+        else pd.concat([transactions_df, new_transaction], ignore_index=True)
     )
-    os.close(descriptor)
-    try:
-        with pd.ExcelWriter(temporary_path) as writer:
-            for sheet, frame in sheets.items():
-                frame.to_excel(writer, sheet_name=sheet, index=False)
-        os.replace(temporary_path, database_path)
-    finally:
-        if os.path.exists(temporary_path):
-            os.unlink(temporary_path)
+
+    write_all_sheets(database_path, sheets)
 
 
 def _process_transaction(emp_id, main_budget, sub_budget, amount, description,
@@ -192,7 +318,7 @@ def _process_transaction(emp_id, main_budget, sub_budget, amount, description,
         return employee_result
 
     try:
-        amount_value = Decimal(str(amount))
+        amount_value = Decimal(str(amount).replace(",", "").strip())
     except InvalidOperation:
         return {"status": "error", "message": "Amount must be a valid number"}
     if not amount_value.is_finite() or amount_value <= 0:
@@ -201,22 +327,18 @@ def _process_transaction(emp_id, main_budget, sub_budget, amount, description,
     raw_sub_budget = str(sub_budget).strip()
     if not raw_sub_budget:
         return {"status": "error", "message": "Sub budget code is required"}
-    try:
-        sub_budget = budget_loader.normalize_code(raw_sub_budget)
-    except ValueError as error:
-        return {"status": "error", "message": str(error)}
 
     try:
         catalog = budget_loader.read_catalog()
     except (OSError, ValueError) as error:
         return {"status": "error", "message": str(error)}
-    main_code = sub_budget[0]
-    main_entry = next(
-        (item for item in catalog["main"] if item["code"] == main_code),
-        None,
-    )
-    if main_entry is None:
-        return {"status": "error", "message": f"Unknown main budget code: {main_code}"}
+
+    main_entry, sub_entry = _find_sub_entry(catalog, raw_sub_budget)
+    if sub_entry is None or main_entry is None:
+        return {"status": "error", "message": f"Unknown budget code: {raw_sub_budget}"}
+
+    sub_budget = sub_entry["code"]
+    main_code = main_entry["code"]
     main_value = str(main_budget).strip()
     accepted_main_values = {
         main_code.casefold(),
@@ -273,7 +395,7 @@ def _process_transaction(emp_id, main_budget, sub_budget, amount, description,
         if docx2pdf is None:
             raise RuntimeError("docx2pdf is required for PDF generation")
 
-        doc_v = Document("VoucherTemplate.docx")
+        doc_v = Document(_resolve_template_path("VoucherTemplate.docx"))
         for paragraph in doc_v.paragraphs:
             if "Name:" in paragraph.text:
                 paragraph.text = paragraph.text.replace("Name:", f"Name: {emp_name}")
@@ -297,14 +419,14 @@ def _process_transaction(emp_id, main_budget, sub_budget, amount, description,
         doc_v.save(files[0])
         docx2pdf.convert(files[0], files[1])
 
-        doc_c = Document("CoverLetterTemplate.docx")
+        doc_c = Document(_resolve_template_path("CoverLetterTemplate.docx"))
         for paragraph in doc_c.paragraphs:
             if paragraph.text.strip() == "Date":
                 paragraph.text = date_str
             if "Budget Name" in paragraph.text:
                 paragraph.text = (
                     paragraph.text.replace("Budget Name", main_budget)
-                    .replace("Year", "2026")
+                    .replace("Year", str(datetime.now().year))
                     .replace("Budget Code", sub_budget)
                 )
             if "Prepared by" in paragraph.text and ".........." in paragraph.text:
@@ -358,16 +480,19 @@ def process_transaction(emp_id, main_budget, sub_budget, amount, description,
             emp_id, main_budget, sub_budget, amount, description, payment_method, prepared_by
         )
 
+
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         print(json.dumps({"status": "error", "message": "No command provided"}))
         sys.exit(1)
-        
+
     cmd = sys.argv[1]
     if cmd == 'get_employee':
         print(json.dumps(get_employee(sys.argv[2])))
     elif cmd == 'get_budgets':
         print(json.dumps(get_budgets()))
+    elif cmd == 'save_budgets':
+        print(json.dumps(save_budgets(json.loads(sys.stdin.read() or "{}"))))
     elif cmd == 'process':
         emp_id = sys.argv[2]
         main_budget = sys.argv[3]

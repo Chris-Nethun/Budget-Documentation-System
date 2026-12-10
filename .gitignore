@@ -1,18 +1,22 @@
-# Python
+# Python & PyInstaller
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 venv/
 env/
-
-# JavaScript / Electron
-node_modules/
+build/
 dist/
+
+# JavaScript / Electron / Installers
+node_modules/
 release/
+release_staging/
+installer_output/
 out/
 coverage/
 *.log
+*.blockmap
 
 # Environment and local configuration
 .env
@@ -25,5 +29,8 @@ coverage/
 .DS_Store
 Thumbs.db
 
-# Generated application output
-app (2)/app/Output/
+# Generated runtime data, outputs, and temporary files
+Output/
+backups/
+*.tmp
+*.source-mtime

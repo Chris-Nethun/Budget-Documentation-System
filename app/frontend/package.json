@@ -1,12 +1,13 @@
 {
   "name": "budget-docs-frontend",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "build": "vite build",
     "desktop": "electron .",
     "desktop:dev": "npm run build && electron .",
+    "pack:dir": "npm run build && electron-builder --win dir",
     "dist:win": "npm run build && electron-builder --win nsis"
   },
   "dependencies": {
@@ -31,14 +32,19 @@
     ],
     "extraResources": [
       {
+        "from": "../dist/backend",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
         "from": "..",
         "to": "budget-data",
         "filter": [
-          "backend.py",
-          "budget_loader.py",
-          "desktop_api.py",
           "budget.csv",
           "budgets_extracted.json",
+          "database.xlsx",
           "VoucherTemplate.docx",
           "CoverLetterTemplate.docx"
         ]
